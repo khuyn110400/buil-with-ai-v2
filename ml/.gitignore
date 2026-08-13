@@ -1,0 +1,6 @@
+# Không commit dữ liệu thô, dữ liệu đã xử lý, model đã train (thường nặng).
+data/raw/*.json
+data/processed/
+models/
+.venv/
+__pycache__/
