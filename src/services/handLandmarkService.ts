@@ -16,7 +16,7 @@ async function create(delegate: 'GPU' | 'CPU'): Promise<HandLandmarker> {
   return HandLandmarker.createFromOptions(vision, {
     baseOptions: { modelAssetPath: MODEL_URL, delegate },
     runningMode: 'VIDEO',
-    numHands: 1
+    numHands: 2
   });
 }
 

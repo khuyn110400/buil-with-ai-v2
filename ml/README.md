@@ -1,67 +1,77 @@
-# Pipeline huấn luyện model cử chỉ làng nghề
+# Pipeline huấn luyện cử chỉ làng nghề — PILOT LÀNG SÌNH
 
-Xử lý dữ liệu thu từ "Data Collection Mode" (`#collect`) → train → xuất TensorFlow.js
-để nhúng lại vào game.
+Nhận diện **chuyển động nguyên thủy (motion primitive)** của **cả hai tay** từ
+webcam, để game xâu chuỗi thành các bước làm tranh mộc bản làng Sình.
 
-## 0. Chuẩn bị môi trường
+> **Thiết kế 3 tầng:** Làng nghề = chuỗi **bước** có thứ tự · mỗi bước = **dụng
+> cụ + cử chỉ** · model chỉ học **cử chỉ (primitive)**. Game + dụng cụ + thứ tự
+> bước phân biệt bước nào — nên model không cần tách các bước có chuyển động
+> giống nhau (vd F01 cưa ≈ F09 lăn mực).
+
+## Primitive trong pilot (5 + idle)
+
+| Primitive | Map tới Frame | Mô tả tay |
+|---|---|---|
+| `circle_XY` | F03 | phải xoay chày quanh tâm, trái giữ cối |
+| `tap_Z` | F04·F06·F07 | phải gõ búa lên-xuống, trái giữ đục |
+| `spiral_out` | F11 | phải miết xoắn ốc từ tâm ra, trái đè giấy |
+| `pinch_place` | F10 | **cả hai tay** kẹp mép giấy, nâng-đặt |
+| `sweep` | F02·F08·F13 | phải quét qua lại, trái giữ mép |
+| `idle` | — | tay nghỉ / linh tinh |
+
+## 0. Môi trường
 
 ```bash
 cd ml
-python -m venv .venv && source .venv/bin/activate   # (Windows: .venv\Scripts\activate)
+python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-## 1. Thu thập & đặt dữ liệu
+## 1. Thu dữ liệu (#collect)
 
-- Chạy app, mở `http://localhost:<port>/#collect`, ghi mẫu, bấm **XUẤT FILE JSON**.
-- Chép mọi file JSON vào `ml/data/raw/`.
-- Mỗi người dùng một `participant_id` khác nhau (p01, p02, ...).
+- Mở `http://localhost:<port>/#collect`.
+- Nhập `participant_id` (mỗi người một mã), chọn primitive.
+- **Giữ nút để ghi** → thực hiện trọn động tác bằng **cả hai tay** → **thả** để lưu.
+  Thời lượng tuỳ động tác (2–10s đều được); clip quá ngắn bị bỏ.
+- Xanh lá = tay phải, Vàng = tay trái. Cố gắng để cả hai tay trong khung khi
+  động tác cần hai tay (vd `pinch_place`).
+- **XUẤT FILE JSON** → chép vào `ml/data/raw/`.
 
-## 2. Tiền xử lý
+Chỉ tiêu: ≥5–10 người, ~30–50 mẫu/primitive/người, đủ cả `idle`.
 
-```bash
-python preprocess.py
-```
-Sinh ra `ml/data/processed/{train,val,test}.npz` + `meta.json`. Chia tập **theo người**
-(cùng một người không nằm ở 2 tập → tránh rò rỉ, điểm số thực tế hơn).
-
-## 3. Huấn luyện
+## 2–4. Xử lý → train → xuất
 
 ```bash
-python train.py
+python preprocess.py   # resample về T=48, chuẩn hoá 2 tay, chia theo người
+python train.py        # thêm vận tốc, augment, train 1D-CNN, in confusion matrix
+python export.py       # -> TensorFlow.js trong models/tfjs/
 ```
-Train 1D-CNN, in `classification_report` + `confusion_matrix` trên tập test.
-Lưu `ml/models/gesture_model.keras` + `labels.json`.
 
-## 4. Xuất sang TensorFlow.js
+## Biểu diễn dữ liệu
 
-```bash
-python export.py
-```
-Sinh `ml/models/tfjs/` (model.json + .bin). Copy vào `public/tfjs/` của app.
+- Mỗi clip độ dài biến thiên → **resample về T=48 frame** (nội suy theo các frame
+  có mặt của từng tay → vừa lấp khoảng trống vừa chuẩn hoá độ dài).
+- Chuẩn hoá **từng tay**: tịnh tiến theo cổ tay frame đầu (giữ quỹ đạo), chia tỉ
+  lệ theo cỡ tay. **Không lật gương** (giữ vai trò trái/phải).
+- `preprocess` xuất **chỉ vị trí**: layout mỗi frame `[ R63 | L63 | presR | presL ]`
+  = **128**. `train.py` thêm **vận tốc** → `[ pos126 | vel126 | pres2 ]` = **254**.
+- Tay vắng → toàn số 0 + cờ hiện diện = 0.
 
-## 5. Nhúng vào game (inference real-time)
+## 5. Nhúng vào game (inference) — phải LẶP LẠI Y HỆT
 
-Cần lặp lại **CHÍNH XÁC** bước chuẩn hoá của `preprocess.py` trong JS:
+1. HandLandmarker `numHands:2`, mỗi frame lấy tay R/L theo handedness → buffer trượt.
+2. Khi đủ cửa sổ, **resample về 48 frame**, chuẩn hoá từng tay như trên, ghép
+   `[R63|L63|presR|presL]`, rồi thêm vận tốc → `(48, 254)`.
+3. `model.predict` → softmax các primitive (`labels.json`). Lọc theo ngưỡng +
+   bỏ phiếu thời gian.
+4. **Game (máy trạng thái):** mỗi bước của làng Sình khai báo primitive cần làm;
+   nếu primitive dự đoán == primitive của bước hiện tại → cộng tiến trình, sang bước sau.
 
-1. Mỗi frame: MediaPipe HandLandmarker → 21 điểm `[x,y,z]` → đẩy vào buffer trượt giữ
-   `SEQ_LEN` (30) frame gần nhất.
-2. Khi đủ 30 frame, chuẩn hoá:
-   - **Tịnh tiến:** trừ vị trí cổ tay (landmark 0) của **frame đầu** khỏi mọi điểm ở mọi
-     frame (giữ quỹ đạo chuyển động).
-   - **Tỉ lệ:** chia cho **trung vị** khoảng cách cổ tay(0)↔MCP-giữa(9) qua các frame.
-   - **Lật gương:** nếu tay trái → nhân trục x với −1.
-   - **Vận tốc:** ghép thêm `delta = frame[t] − frame[t−1]` (frame đầu = 0).
-   - Feature cuối: `[pos(63), vel(63)]` → F = 126, shape `(30, 126)`.
-3. `model.predict` → softmax 5 lớp. Lấy `argmax`, chỉ nhận khi xác suất > ngưỡng (vd 0.7),
-   thêm bỏ phiếu theo thời gian để đỡ nhấp nháy.
-4. Nếu lớp == thao tác của làng nghề hiện tại → cộng tiến trình trong `CraftGameView`.
+Thứ tự nhãn = chỉ số lớp:
+`["circle_XY","tap_Z","spiral_out","pinch_place","sweep","idle"]`
 
-Thứ tự nhãn (từ `labels.json`), index = lớp:
-`["press_woodblock", "roll_flower", "slice_candy", "roll_incense", "idle"]`
+## Ghi chú pilot
 
-## Điều chỉnh
-
-- Đổi `SEQ_LEN`, `USE_VELOCITY` trong `preprocess.py` — nhớ đổi đồng bộ ở JS.
-- Lớp hay nhầm nhau (xem confusion matrix) → thu thêm dữ liệu cho lớp đó, hoặc
-  làm động tác khác biệt rõ hơn khi thiết kế.
+- Đây là **subset để validate** toàn bộ vòng thu→train→chơi. Khi 5 primitive này
+  tách tốt (xem confusion matrix), mở rộng dần sang các primitive/bước còn lại.
+- Nếu 2 primitive hay bị nhầm → thiết kế động tác khác biệt hơn hoặc thu thêm data.

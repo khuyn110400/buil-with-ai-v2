@@ -82,9 +82,10 @@ export function drawHandLandmarks(
   landmarks: NormalizedLandmark[],
   width: number,
   height: number,
-  accentColor: string = '#f59e0b'
+  accentColor: string = '#f59e0b',
+  clear: boolean = true
 ) {
-  ctx.clearRect(0, 0, width, height);
+  if (clear) ctx.clearRect(0, 0, width, height);
 
   if (!landmarks || landmarks.length < 21) return;
 

@@ -1,12 +1,13 @@
 """
-Huấn luyện model nhận diện cử chỉ làng nghề (dynamic gesture).
+Huấn luyện — PILOT LÀNG SÌNH (2 tay, primitive).
 
-Đọc ml/data/processed/{train,val,test}.npz, augment tập train, train một
-1D-CNN gọn nhẹ (hợp để chạy real-time trong trình duyệt), rồi đánh giá trên
-tập test (chia theo người) bằng confusion matrix + báo cáo từng lớp.
+Đọc ml/data/processed/*.npz (chỉ chứa VỊ TRÍ), thêm VẬN TỐC, augment tập train,
+train 1D-CNN, đánh giá trên test (chia theo người).
 
-Cách chạy:
-    python ml/train.py
+Layout X vị trí mỗi frame: [ R63 | L63 | presR | presL ] (128).
+Sau khi thêm vận tốc:       [ pos126 | vel126 | pres2 ] (254) → input model.
+
+Chạy:  python ml/train.py
 """
 
 import json
@@ -23,61 +24,47 @@ MODEL_DIR = os.path.join(os.path.dirname(__file__), "models")
 EPOCHS = 80
 BATCH = 32
 SEED = 42
+POS_DIM = 126          # 2 tay * 21 * 3
+PRESENCE_DIM = 2
 
 tf.random.set_seed(SEED)
 np.random.seed(SEED)
 
 
-# --------------------------------------------------------------------------- #
-# Augmentation (chỉ áp cho tập train)
-# --------------------------------------------------------------------------- #
-def augment_batch(X, feature_dim, num_landmarks=21, use_velocity=True):
-    """
-    Làm phong phú dữ liệu để chống overfit. Thao tác trên toạ độ vị trí rồi
-    tính lại vận tốc để hai kênh luôn nhất quán.
-    X: (N, T, F)
-    """
-    N, T, F = X.shape
-    pos_dim = num_landmarks * 3
-    out = []
-    rng = np.random.default_rng(SEED)
+def add_velocity(Xpos):
+    """(N,T,128) vị trí -> (N,T,254) gồm vị trí + vận tốc + cờ hiện diện."""
+    pos = Xpos[..., :POS_DIM]
+    pres = Xpos[..., POS_DIM:]
+    vel = np.zeros_like(pos)
+    vel[:, 1:, :] = pos[:, 1:, :] - pos[:, :-1, :]
+    return np.concatenate([pos, vel, pres], axis=-1)
+
+
+def augment_positions(Xpos, seed=SEED):
+    """Augment TRÊN VỊ TRÍ (để vận tốc tính lại vẫn nhất quán). Giữ nguyên cờ."""
+    N, T, _ = Xpos.shape
+    rng = np.random.default_rng(seed)
+    out = Xpos.copy()
+    pos = out[..., :POS_DIM].reshape(N, T, 2, 21, 3)  # (N,T,hand,pt,xyz)
 
     for i in range(N):
-        pos = X[i, :, :pos_dim].reshape(T, num_landmarks, 3).copy()
-
-        # 1) Nhiễu Gauss nhỏ (jitter).
-        pos += rng.normal(0, 0.01, pos.shape).astype(np.float32)
-
-        # 2) Co giãn tỉ lệ ngẫu nhiên ±15%.
-        pos *= rng.uniform(0.85, 1.15)
-
-        # 3) Xoay nhẹ quanh trục z (mặt phẳng ảnh) ±15°.
-        theta = rng.uniform(-np.pi / 12, np.pi / 12)
+        p = pos[i]
+        p += rng.normal(0, 0.01, p.shape).astype(np.float32)   # jitter
+        p *= rng.uniform(0.85, 1.15)                           # scale
+        theta = rng.uniform(-np.pi / 12, np.pi / 12)           # xoay quanh z ±15°
         c, s = np.cos(theta), np.sin(theta)
-        x, y = pos[..., 0].copy(), pos[..., 1].copy()
-        pos[..., 0] = c * x - s * y
-        pos[..., 1] = s * x + c * y
-
-        # 4) Dịch thời gian nhẹ (time-shift) bằng lăn vòng vài frame.
-        shift = rng.integers(-2, 3)
+        x, y = p[..., 0].copy(), p[..., 1].copy()
+        p[..., 0] = c * x - s * y
+        p[..., 1] = s * x + c * y
+        shift = int(rng.integers(-2, 3))                       # dịch thời gian
         if shift != 0:
-            pos = np.roll(pos, shift, axis=0)
+            p[:] = np.roll(p, shift, axis=0)
+        pos[i] = p
 
-        flat = pos.reshape(T, -1)
-        if use_velocity:
-            vel = np.zeros_like(flat)
-            vel[1:] = flat[1:] - flat[:-1]
-            feat = np.concatenate([flat, vel], axis=-1)
-        else:
-            feat = flat
-        out.append(feat)
-
-    return np.array(out, dtype=np.float32)
+    out[..., :POS_DIM] = pos.reshape(N, T, POS_DIM)
+    return out
 
 
-# --------------------------------------------------------------------------- #
-# Model
-# --------------------------------------------------------------------------- #
 def build_model(T, F, n_classes):
     m = models.Sequential([
         layers.Input(shape=(T, F)),
@@ -93,9 +80,7 @@ def build_model(T, F, n_classes):
         layers.Dropout(0.3),
         layers.Dense(n_classes, activation="softmax"),
     ])
-    m.compile(optimizer="adam",
-              loss="sparse_categorical_crossentropy",
-              metrics=["accuracy"])
+    m.compile(optimizer="adam", loss="sparse_categorical_crossentropy", metrics=["accuracy"])
     return m
 
 
@@ -113,15 +98,18 @@ def main():
     Xtr, ytr = load("train")
     Xval, yval = load("val")
     Xte, yte = load("test")
-    F = Xtr.shape[-1]
-    print(f"train={Xtr.shape}  val={Xval.shape}  test={Xte.shape}  F={F}")
 
-    # Augment train x2 (bản gốc + bản biến đổi).
-    Xaug = augment_batch(Xtr, F, meta["num_landmarks"], meta["use_velocity"])
-    Xtr_full = np.concatenate([Xtr, Xaug], axis=0)
+    # Augment train (x2) TRÊN VỊ TRÍ, rồi mới thêm vận tốc cho tất cả.
+    Xtr_aug = augment_positions(Xtr)
+    Xtr_pos = np.concatenate([Xtr, Xtr_aug], axis=0)
     ytr_full = np.concatenate([ytr, ytr], axis=0)
 
-    # Cân bằng lớp.
+    Xtr_f = add_velocity(Xtr_pos)
+    Xval_f = add_velocity(Xval)
+    Xte_f = add_velocity(Xte)
+    F = Xtr_f.shape[-1]
+    print(f"train={Xtr_f.shape} val={Xval_f.shape} test={Xte_f.shape} F={F}")
+
     classes = np.unique(ytr_full)
     weights = compute_class_weight("balanced", classes=classes, y=ytr_full)
     class_weight = {int(c): float(w) for c, w in zip(classes, weights)}
@@ -130,33 +118,27 @@ def main():
     model.summary()
 
     callbacks = [
-        tf.keras.callbacks.EarlyStopping(monitor="val_loss", patience=12,
-                                         restore_best_weights=True),
-        tf.keras.callbacks.ReduceLROnPlateau(monitor="val_loss", factor=0.5,
-                                             patience=5, min_lr=1e-5),
+        tf.keras.callbacks.EarlyStopping(monitor="val_loss", patience=12, restore_best_weights=True),
+        tf.keras.callbacks.ReduceLROnPlateau(monitor="val_loss", factor=0.5, patience=5, min_lr=1e-5),
     ]
-    model.fit(Xtr_full, ytr_full, validation_data=(Xval, yval),
+    model.fit(Xtr_f, ytr_full, validation_data=(Xval_f, yval),
               epochs=EPOCHS, batch_size=BATCH, class_weight=class_weight,
               callbacks=callbacks, verbose=2)
 
-    # Đánh giá trên test (theo người).
-    print("\n===== ĐÁNH GIÁ TRÊN TẬP TEST (chia theo người) =====")
-    proba = model.predict(Xte, verbose=0)
-    ypred = proba.argmax(axis=1)
+    print("\n===== ĐÁNH GIÁ TRÊN TEST (chia theo người) =====")
+    ypred = model.predict(Xte_f, verbose=0).argmax(axis=1)
     print(classification_report(yte, ypred, target_names=labels, zero_division=0))
-    print("Confusion matrix (hàng = thật, cột = dự đoán):")
+    print("Confusion matrix (hàng=thật, cột=đoán):")
     print(confusion_matrix(yte, ypred))
 
     os.makedirs(MODEL_DIR, exist_ok=True)
-    keras_path = os.path.join(MODEL_DIR, "gesture_model.keras")
-    model.save(keras_path)
+    model.save(os.path.join(MODEL_DIR, "gesture_model.keras"))
     with open(os.path.join(MODEL_DIR, "labels.json"), "w", encoding="utf-8") as f:
         json.dump({"labels": labels, "seq_len": T, "feature_dim": int(F),
-                   "use_velocity": meta["use_velocity"]}, f,
-                  ensure_ascii=False, indent=2)
-    print(f"\n✅ Đã lưu model: {keras_path}")
-    print(f"   Nhãn + cấu hình: {os.path.join(MODEL_DIR, 'labels.json')}")
-    print("   Bước tiếp: python ml/export.py để chuyển sang TensorFlow.js")
+                   "pos_dim": POS_DIM, "presence_dim": PRESENCE_DIM, "n_hands": 2},
+                  f, ensure_ascii=False, indent=2)
+    print(f"\n✅ Lưu model: {os.path.join(MODEL_DIR, 'gesture_model.keras')}")
+    print("   Tiếp: python ml/export.py")
 
 
 if __name__ == "__main__":
