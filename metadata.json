@@ -1,0 +1,6 @@
+{
+  "name": "Ngày Ấy - Làng Nghề Huế",
+  "description": "Game kể chuyện điều khiển bằng cử chỉ tay, lấy bối cảnh làng nghề thủ công Huế.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
